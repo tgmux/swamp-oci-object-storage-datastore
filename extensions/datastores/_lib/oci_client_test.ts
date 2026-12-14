@@ -23,9 +23,10 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "jsr:@std/assert@1.0.19";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import {
   classifyOciCredentialError,
+  clearNamespaceCache,
   NotFoundError,
   OciClient,
   OciOperationError,
@@ -321,14 +322,201 @@ Deno.test({
 });
 
 Deno.test({
-  name: "copyObject copies the bytes; Content-MD5 is sent and checked",
+  name:
+    "copyObject without a known region copies through the client, keeping metadata",
   sanitizeResources: false,
   fn: async () => {
     await withOciEmulator({}, async (oci, state) => {
-      await oci.putObject("src", enc("payload"));
+      await oci.putObjectConditional("src", enc("payload"), undefined, {
+        metadata: { sha256: "abc" },
+      });
       await oci.copyObject("src", "dst");
       assertEquals(dec(state.objects.get("dst")!.body), "payload");
+      assertEquals(state.objects.get("dst")!.metadata, { sha256: "abc" });
+      assert(!state.requests.some((r) => r.kind === "copy"));
+      await assertRejects(() => oci.copyObject("absent", "x"), NotFoundError);
     });
+  },
+});
+
+Deno.test({
+  name:
+    "copyObject with a region copies server side and waits for the work request",
+  sanitizeResources: false,
+  fn: async () => {
+    await withOciEmulator({ copyPolls: 2 }, async (_oci, state, endpoint) => {
+      const oci = new OciClient({
+        bucket: EMULATOR_BUCKET,
+        namespace: EMULATOR_NAMESPACE,
+        endpoint,
+        region: "eu-frankfurt-1",
+        prefix: "pre",
+      }, null);
+      await oci.putObjectConditional("src", enc("payload"), undefined, {
+        metadata: { sha256: "abc" },
+      });
+      await oci.copyObject("src", "dst");
+      assertEquals(dec(state.objects.get("pre/dst")!.body), "payload");
+      assertEquals(state.objects.get("pre/dst")!.metadata, { sha256: "abc" });
+      assertEquals(state.requests.filter((r) => r.kind === "copy").length, 1);
+      assertEquals(
+        state.requests.filter((r) => r.kind === "workRequest").length,
+        3,
+      );
+      // No bytes went through the client.
+      assert(!state.requests.some((r) => r.kind === "media"));
+
+      state.options.copyFails = "disk on fire";
+      const err = await assertRejects(
+        () => oci.copyObject("src", "dst2"),
+        OciOperationError,
+      );
+      assertStringIncludes(err.message, "FAILED");
+      assertStringIncludes(err.message, "disk on fire");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "one caller's abort does not fail another client waiting on the same namespace lookup",
+  sanitizeResources: false,
+  fn: async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => release = r);
+    const { handler } = createOciEmulatorHandler();
+    await withServer(async (req) => {
+      if (new URL(req.url).pathname === "/n/") await gate;
+      return handler(req);
+    }, async (base) => {
+      clearNamespaceCache();
+      const config = { bucket: EMULATOR_BUCKET, endpoint: base };
+      const a = new OciClient(config, null);
+      const b = new OciClient(config, null);
+      const controller = new AbortController();
+      const first = a.namespace(controller.signal);
+      const second = b.namespace();
+      controller.abort(new DOMException("cancelled", "AbortError"));
+      await assertRejects(() => first);
+      release();
+      assertEquals(await second, EMULATOR_NAMESPACE);
+      clearNamespaceCache();
+    });
+    release();
+  },
+});
+
+Deno.test({
+  name:
+    "a 409 other than ConcurrentObjectUpdate on a conditional write is an error, not a refusal",
+  sanitizeResources: false,
+  fn: async () => {
+    await withOciEmulator({}, async (oci, state) => {
+      state.options.respondTo = (method) =>
+        method === "PUT"
+          ? Response.json({ code: "RetentionRuleViolation" }, { status: 409 })
+          : undefined;
+      const err = await assertRejects(
+        () => oci.putObjectConditional("k", enc("v")),
+        OciOperationError,
+      );
+      assertEquals(err.code, "RetentionRuleViolation");
+      state.options.respondTo = (method) =>
+        method === "PUT"
+          ? Response.json({ code: "ConcurrentObjectUpdate" }, { status: 409 })
+          : undefined;
+      assertEquals(await oci.putObjectConditional("k", enc("v")), null);
+    });
+  },
+});
+
+Deno.test({
+  name: "object names the URL parser would rewrite are refused",
+  sanitizeResources: false,
+  fn: async () => {
+    await withOciEmulator({}, async (oci, state, endpoint) => {
+      for (const name of ["", ".", ".."]) {
+        await assertRejects(() => oci.getObject(name), OciOperationError);
+        await assertRejects(() => oci.deleteObject(name), OciOperationError);
+      }
+      assertEquals(state.requests.length, 0);
+      // Under a prefix the encoded "/" keeps ".." an ordinary object name.
+      const prefixed = new OciClient({
+        bucket: EMULATOR_BUCKET,
+        namespace: EMULATOR_NAMESPACE,
+        endpoint,
+        prefix: "pre",
+      }, null);
+      await prefixed.putObject("..", enc("dots"));
+      assertEquals(dec(state.objects.get("pre/..")!.body), "dots");
+    });
+  },
+});
+
+Deno.test({
+  name: "a listing that repeats its page token stops with an error",
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(
+      () => Response.json({ objects: [{ name: "a" }], nextStartWith: "a" }),
+      async (base) => {
+        const oci = new OciClient({
+          bucket: "b",
+          namespace: "ns",
+          endpoint: base,
+        }, null);
+        await assertRejects(
+          () => oci.listAllObjects(),
+          OciOperationError,
+          "repeated the page token",
+        );
+      },
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "regions outside oc1 get their realm's domain; short region codes are refused",
+  sanitizeResources: false,
+  fn: async () => {
+    const urls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((input: string | URL | Request) => {
+      urls.push(String(input instanceof Request ? input.url : input));
+      return Promise.reject(new TypeError("offline"));
+    }) as typeof fetch;
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const source = (region: string): OciCredentialSource => ({
+      authType: "api_key",
+      identity: () => Promise.resolve({ keyId: "t/u/f", privateKey }),
+      location: () => Promise.resolve({ region }),
+      invalidate: () => {},
+      rejectedHint: () => "",
+    });
+    try {
+      const gov = new OciClient(
+        { bucket: "b", namespace: "ns" },
+        source("us-gov-ashburn-1"),
+      );
+      const err = await assertRejects(() => gov.getObject("k"));
+      assertEquals(
+        urls.at(-1),
+        "https://objectstorage.us-gov-ashburn-1.oraclegovcloud.com/n/ns/b/b/o/k",
+      );
+      assertStringIncludes((err as Error).message, "set endpoint");
+      const short = new OciClient(
+        { bucket: "b", namespace: "ns" },
+        source("iad"),
+      );
+      await assertRejects(
+        () => short.getObject("k"),
+        OciOperationError,
+        "not an OCI region identifier",
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   },
 });
 

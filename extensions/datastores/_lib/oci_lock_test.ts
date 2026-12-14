@@ -930,9 +930,10 @@ Deno.test("OciLock: inspect reports a read failure instead of an empty lock", as
   }
   mock.failGetWith = undefined;
 
-  // A 404 that reached us without being narrowed still means absent.
+  // OCI's other 404s (BucketNotFound, NotAuthorizedOrNotFound: a policy
+  // that stopped allowing the read) are not the lock object being absent.
   mock.failGetWith = () => ociError(404);
-  assertEquals(await lock.inspect(), null);
+  await assertRejects(() => lock.inspect());
   mock.failGetWith = undefined;
 
   // A body that cannot be decoded is not an empty lock either.

@@ -31,19 +31,24 @@ New datastores are set up as v3 by default. Pass `--format 2` to get v2.
 
 ### Config
 
-| Key                | Default                                          | Meaning                                                                   |
-| ------------------ | ------------------------------------------------ | ------------------------------------------------------------------------- |
-| `bucket`           | (required)                                       | Bucket name                                                               |
-| `prefix`           | none                                             | Object name prefix, without leading or trailing `/`                       |
-| `region`           | profile `region`, `OCI_CLI_REGION`, instance's   | Region identifier, e.g. `eu-frankfurt-1`                                  |
-| `namespaceName`    | `GET /n/`                                        | The tenancy's Object Storage namespace                                    |
-| `endpoint`         | `https://objectstorage.<region>.oraclecloud.com` | Override for other realms, dedicated regions or private endpoints         |
-| `auth`             | `OCI_CLI_AUTH`, else `api_key`                   | `api_key`, `security_token`, `instance_principal` or `resource_principal` |
-| `configFile`       | `OCI_CLI_CONFIG_FILE`, else `~/.oci/config`      | OCI config file (`api_key`, `security_token`)                             |
-| `profile`          | `OCI_CLI_PROFILE`, else `DEFAULT`                | Profile in that file                                                      |
-| `pullConcurrency`  | 50                                               | Concurrent downloads during a pull                                        |
-| `pushConcurrency`  | 25                                               | Concurrent uploads during a push                                          |
-| `requestTimeoutMs` | 30000                                            | Per-request timeout; `SWAMP_OCI_REQUEST_TIMEOUT_MS` overrides             |
+| Key                | Default                                         | Meaning                                                                                                |
+| ------------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `bucket`           | (required)                                      | Bucket name                                                                                            |
+| `prefix`           | none                                            | Object name prefix, without leading or trailing `/`                                                    |
+| `region`           | profile `region`, `OCI_CLI_REGION`, instance's  | Region identifier, e.g. `eu-frankfurt-1`                                                               |
+| `namespaceName`    | `GET /n/`                                       | The tenancy's Object Storage namespace                                                                 |
+| `endpoint`         | `https://objectstorage.<region>.<realm domain>` | Override for other realms, dedicated regions or private endpoints; https only (http only to localhost) |
+| `auth`             | `OCI_CLI_AUTH`, else `api_key`                  | `api_key`, `security_token`, `instance_principal` or `resource_principal`                              |
+| `configFile`       | `OCI_CLI_CONFIG_FILE`, else `~/.oci/config`     | OCI config file (`api_key`, `security_token`)                                                          |
+| `profile`          | `OCI_CLI_PROFILE`, else `DEFAULT`               | Profile in that file                                                                                   |
+| `pullConcurrency`  | 50                                              | Concurrent downloads during a pull                                                                     |
+| `pushConcurrency`  | 25                                              | Concurrent uploads during a push                                                                       |
+| `requestTimeoutMs` | 30000                                           | Per-request timeout; `SWAMP_OCI_REQUEST_TIMEOUT_MS` overrides                                          |
+
+The realm domain is `oraclecloud.com`, except for the US and UK government
+regions, `ap-chiyoda-1`, `ap-ibaraki-1`, `eu-frankfurt-2` and `eu-madrid-2`,
+which get their realm's own; an instance principal reads it from the instance.
+For any other realm, set `endpoint`.
 
 Leave `auth`, `configFile` and `profile` out of a shared `.swamp.yaml`. Each
 machine can then pick its own credentials through the environment: say, an API
@@ -93,8 +98,9 @@ possibilities.
   modification time without rewriting it, so swamp re-puts any chunk it keeps.
 - **`has` lists a shard from two hashes up.** OCI prices all requests the same,
   so listing is cheaper than one HEAD per hash.
-- **`copyObject` reads and writes the object.** OCI's CopyObject is an
-  asynchronous work request.
+- **Copies wait on a work request.** Namespace migration copies objects with
+  OCI's CopyObject, which runs asynchronously; the datastore polls the work
+  request until it completes (up to 15 minutes per object).
 
 ## Development
 

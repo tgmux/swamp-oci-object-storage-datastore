@@ -47,6 +47,7 @@ import type {
 } from "./_lib/interfaces.ts";
 import {
   NotFoundError,
+  OCI_REGION_RE,
   OciClient,
   type OciClientConfig,
 } from "./_lib/oci_client.ts";
@@ -77,6 +78,25 @@ export type {
 // OCI bucket names: 1-256 letters, numbers, hyphens, underscores and periods.
 const OCI_BUCKET_NAME_RE = /^[A-Za-z0-9._-]{1,256}$/;
 
+/**
+ * True when an endpoint is acceptable: https, or http to a loopback host
+ * (emulators). Requests are signed, but an object upload's body is not, so
+ * plain http elsewhere would let the network alter what is stored. No
+ * userinfo, query or fragment: the client appends paths to the endpoint.
+ */
+function endpointAcceptable(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password || url.search || url.hash) return false;
+  if (url.protocol === "https:") return true;
+  return url.protocol === "http:" &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+}
+
 const ociConfigSchema = z.object({
   bucket: z.string()
     .regex(
@@ -84,6 +104,7 @@ const ociConfigSchema = z.object({
       "Bucket names must be 1-256 characters of letters, numbers, " +
         "hyphens, underscores and periods",
     )
+    .refine((b) => b !== "." && b !== "..", 'Bucket name cannot be "." or ".."')
     .describe("OCI Object Storage bucket name"),
   prefix: z.string().optional()
     .refine(
@@ -102,12 +123,22 @@ const ociConfigSchema = z.object({
       "Object Storage namespace of the tenancy (read from the API when " +
         "omitted)",
     ),
-  region: z.string().regex(/^[a-z0-9-]+$/).optional()
+  region: z.string()
+    .regex(
+      OCI_REGION_RE,
+      "Region must be a region identifier such as eu-frankfurt-1",
+    )
+    .optional()
     .describe(
       "Region identifier, e.g. eu-frankfurt-1 (defaults to the profile's " +
         "region, OCI_CLI_REGION or the instance's region)",
     ),
-  endpoint: z.string().url().optional()
+  endpoint: z.string().url()
+    .refine(endpointAcceptable, {
+      message: "Endpoint must be an https URL with no credentials, query or " +
+        "fragment (plain http only to localhost)",
+    })
+    .optional()
     .describe(
       "Object Storage endpoint URL, overriding the one built from the " +
         "region (for other realms, private endpoints or emulators)",

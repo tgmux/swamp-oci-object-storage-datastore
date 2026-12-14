@@ -23,7 +23,9 @@ import { Attr, getTracer } from "./tracing.ts";
 import {
   credentialSourceFor,
   type OciAuthSettings,
+  OciCredentialError,
   type OciCredentialSource,
+  raceSignal,
   signRequest,
 } from "./oci_auth.ts";
 
@@ -83,7 +85,14 @@ export interface PutObjectOptions {
    * timeout, so a large body on a slow link can finish. Off by default.
    */
   timeoutScalesWithBody?: boolean;
+  /** Stored as `opc-meta-*` user metadata. */
+  metadata?: Record<string, string>;
 }
+
+/** How long a server-side copy may take before `copyObject` gives up. */
+export const COPY_WORK_REQUEST_TIMEOUT_MS = 15 * 60_000;
+const COPY_POLL_MIN_MS = 200;
+const COPY_POLL_MAX_MS = 5_000;
 
 /**
  * Overall timeout for loading credentials: config and key files, or the
@@ -166,12 +175,14 @@ export async function confirmOciKeyMissing(
  * write can also meet 409 (`ConcurrentObjectUpdate`: another write to the
  * same object is in flight); for a create-only or compare-and-swap write that
  * other write is the one to defer to, so it counts as refused, as the GCS
- * datastore this was ported from treats 409. Only `putObjectConditional` and
- * `putObjectCas` consult this.
+ * datastore this was ported from treats 409. Any other 409 code (a
+ * retention rule, a read-only bucket) is a real error and is thrown. Only
+ * `putObjectConditional` and `putObjectCas` consult this.
  */
 export function isPreconditionFailure(err: unknown): boolean {
   return err instanceof PreconditionFailedError ||
-    (err instanceof OciOperationError && err.httpStatusCode === 409);
+    (err instanceof OciOperationError && err.httpStatusCode === 409 &&
+      (err.code === undefined || err.code === "ConcurrentObjectUpdate"));
 }
 
 /** Max bytes of response body displayed in the error preview string. */
@@ -360,10 +371,48 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** Percent-encodes an object name for a path segment, `/` included. */
+/**
+ * Percent-encodes an object name for a path segment, `/` included. The URL
+ * parser removes `.` and `..` segments even when percent-encoded, so those
+ * names (and the empty name) would address the bucket or the object list
+ * instead: they are refused.
+ */
 function encodeObjectName(name: string): string {
+  if (name === "" || name === "." || name === "..") {
+    throw new OciOperationError(
+      `Invalid OCI object name ${JSON.stringify(name)}`,
+      {
+        name: "InvalidObjectName",
+        httpStatusCode: null,
+        code: undefined,
+        bodyPreview: undefined,
+        requestId: undefined,
+      },
+    );
+  }
   return encodeURIComponent(name);
 }
+
+/**
+ * Realm domains of regions outside the commercial realm (oc1). Any other
+ * realm needs `endpoint` in the datastore config.
+ */
+const REALM_DOMAINS: Record<string, string> = {
+  "us-langley-1": "oraclegovcloud.com",
+  "us-luke-1": "oraclegovcloud.com",
+  "us-gov-ashburn-1": "oraclegovcloud.com",
+  "us-gov-chicago-1": "oraclegovcloud.com",
+  "us-gov-phoenix-1": "oraclegovcloud.com",
+  "uk-gov-london-1": "oraclegovcloud.uk",
+  "uk-gov-cardiff-1": "oraclegovcloud.uk",
+  "ap-chiyoda-1": "oraclecloud8.com",
+  "ap-ibaraki-1": "oraclecloud8.com",
+  "eu-frankfurt-2": "oraclecloud.eu",
+  "eu-madrid-2": "oraclecloud.eu",
+};
+
+/** A region identifier, e.g. `eu-frankfurt-1` or `us-gov-ashburn-1`. */
+export const OCI_REGION_RE = /^[a-z]{2}(-[a-z]+)+-[0-9]+$/;
 
 function parseDate(value: string | null | undefined): Date | undefined {
   if (!value) return undefined;
@@ -458,7 +507,7 @@ export class OciClient {
     }
     this.resolvedBase ??= (async () => {
       const location = this.credentials
-        ? await this.credentials.location(signal)
+        ? await this.credentials.location()
         : {};
       const region = this.config.region ?? location.region;
       if (!region) {
@@ -474,33 +523,48 @@ export class OciClient {
           },
         );
       }
+      if (!OCI_REGION_RE.test(region)) {
+        throw new OciOperationError(
+          `"${region}" is not an OCI region identifier (e.g. ` +
+            `eu-frankfurt-1); short codes such as "fra" are not accepted`,
+          {
+            name: "ConfigurationError",
+            httpStatusCode: null,
+            code: undefined,
+            bodyPreview: undefined,
+            requestId: undefined,
+          },
+        );
+      }
       return `https://objectstorage.${region}.${
-        location.realmDomain ?? "oraclecloud.com"
+        location.realmDomain ?? REALM_DOMAINS[region] ?? "oraclecloud.com"
       }`;
     })();
     this.resolvedBase.catch(() => {
       this.resolvedBase = undefined;
     });
-    return this.resolvedBase;
+    // Shared by concurrent requests: each waits on its own signal only.
+    return raceSignal(this.resolvedBase, signal);
   }
 
   /** The Object Storage namespace, from the config or `GET /n/`. */
   namespace(signal?: AbortSignal): Promise<string> {
     if (this.config.namespace) return Promise.resolve(this.config.namespace);
     this.resolvedNamespace ??= (async () => {
-      const base = await this.baseUrl(signal);
+      const base = await this.baseUrl();
       const cacheKey = `${base}\0${this.credentials?.authType ?? "none"}\0${
         this.config.configFile ?? ""
       }\0${this.config.profile ?? ""}`;
       let pending = namespaceCache.get(cacheKey);
       if (!pending) {
         pending = (async () => {
+          // No caller signal: other clients may wait on this lookup too.
           const resp = await this.send({
             op: "getNamespace",
             method: "GET",
             path: "/n/",
             absolutePath: true,
-          }, signal);
+          }, undefined);
           const value = await resp.json();
           if (typeof value !== "string" || value === "") {
             throw new Error(
@@ -517,7 +581,7 @@ export class OciClient {
     this.resolvedNamespace.catch(() => {
       this.resolvedNamespace = undefined;
     });
-    return this.resolvedNamespace;
+    return raceSignal(this.resolvedNamespace, signal);
   }
 
   private async url(spec: RequestSpec, signal?: AbortSignal): Promise<URL> {
@@ -693,8 +757,9 @@ export class OciClient {
       try {
         const signal = composeSignal(userSignal, timeoutMs);
         let response: Response;
+        let url: URL | undefined;
         try {
-          const url = await this.url(spec, signal);
+          url = await this.url(spec, signal);
           const headers = new Headers(spec.headers ?? {});
           headers.set("accept", "application/json");
           headers.set("opc-client-request-id", crypto.randomUUID());
@@ -718,7 +783,24 @@ export class OciClient {
           const isErr = err instanceof Error;
           const name = isErr ? err.name : "Error";
           const message = isErr ? err.message : String(err);
-          if (name === "CredentialsProviderError") throw err;
+          if (name === "CredentialsProviderError") {
+            // A metadata or auth service blip: retryable (status null), the
+            // loader's message kept. A setup problem is thrown as it is.
+            if (err instanceof OciCredentialError && err.transient) {
+              throw new OciOperationError(
+                `OCI ${spec.op}: credentials unavailable — ${message}`,
+                {
+                  name: "CredentialsUnavailable",
+                  httpStatusCode: null,
+                  code: undefined,
+                  bodyPreview: undefined,
+                  requestId: undefined,
+                  cause: err,
+                },
+              );
+            }
+            throw err;
+          }
           if (name === "TimeoutError") {
             throw new OciOperationError(
               `OCI ${spec.op} timed out after ${timeoutMs}ms`,
@@ -742,8 +824,13 @@ export class OciClient {
               cause: err,
             });
           }
+          const hint = this.config.endpoint
+            ? ""
+            : ` (endpoint ${
+              url?.host ?? "unresolved"
+            }: for a region outside the commercial realm, set endpoint)`;
           throw new OciOperationError(
-            `OCI ${spec.op} transport failure — ${message}`,
+            `OCI ${spec.op} transport failure — ${message}${hint}`,
             {
               name,
               httpStatusCode: null,
@@ -906,7 +993,10 @@ export class OciClient {
       op: "putObject",
       method: "PUT",
       path: this.objectPath(key),
-      headers: OciClient.putHeaders(body),
+      headers: OciClient.putHeaders(
+        body,
+        OciClient.metadataHeaders(options?.metadata),
+      ),
       body,
       key,
       timeoutMs: options?.timeoutScalesWithBody
@@ -925,12 +1015,14 @@ export class OciClient {
   async getObject(
     key: string,
     signal?: AbortSignal,
+    options?: { timeoutMs?: number },
   ): Promise<{ data: Uint8Array; etag?: string }> {
     const resp = await this.send({
       op: "getObject",
       method: "GET",
       path: this.objectPath(key),
       key,
+      timeoutMs: options?.timeoutMs,
     }, signal);
     const etag = resp.headers.get("etag") ?? undefined;
     return { data: new Uint8Array(await resp.arrayBuffer()), etag };
@@ -1107,18 +1199,151 @@ export class OciClient {
   }
 
   /**
-   * Copies an object within the bucket. OCI's CopyObject is an
-   * asynchronous work request, so this reads the source and writes the
-   * destination instead: the copy is complete when the promise resolves.
+   * Copies an object within the bucket, server side: OCI's CopyObject starts
+   * a work request, which this polls until it completes, so the copy is
+   * done when the promise resolves. User metadata is copied with the bytes.
+   *
+   * CopyObject names the destination region. When it cannot be known (an
+   * `endpoint` with no `region`, as in tests against an emulator), the copy
+   * reads the source and writes the destination instead, with its metadata
+   * and with timeouts scaled to the object's size.
    */
   async copyObject(
     sourceKey: string,
     destKey: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    const { data } = await this.getObject(sourceKey, signal);
+    const source = this.fullKey(sourceKey);
+    const dest = this.fullKey(destKey);
+    encodeObjectName(source);
+    encodeObjectName(dest);
+    const region = await this.copyRegion(signal);
+    if (!region) {
+      await this.copyThroughClient(sourceKey, destKey, signal);
+      return;
+    }
+    const namespace = await this.namespace(signal);
+    const resp = await this.send({
+      op: "copyObject",
+      method: "POST",
+      path: "/actions/copyObject",
+      headers: { "content-type": "application/json" },
+      body: new TextEncoder().encode(JSON.stringify({
+        sourceObjectName: source,
+        destinationRegion: region,
+        destinationNamespace: namespace,
+        destinationBucket: this.bucket,
+        destinationObjectName: dest,
+      })),
+      key: destKey,
+    }, signal);
+    await resp.body?.cancel().catch(() => {});
+    const workRequestId = resp.headers.get("opc-work-request-id");
+    if (!workRequestId) {
+      throw new OciOperationError(
+        "OCI copyObject returned no opc-work-request-id",
+        {
+          name: "OciOperationError",
+          httpStatusCode: resp.status,
+          code: undefined,
+          bodyPreview: undefined,
+          requestId: resp.headers.get("opc-request-id") ?? undefined,
+        },
+      );
+    }
+    await this.awaitWorkRequest(workRequestId, `copy ${source}`, signal);
+  }
+
+  /** The region CopyObject should name, or undefined when unknown. */
+  private async copyRegion(signal?: AbortSignal): Promise<string | undefined> {
+    if (this.config.region) return this.config.region;
+    if (this.config.endpoint) {
+      const host = new URL(this.config.endpoint).hostname;
+      const match = /^objectstorage\.([a-z0-9-]+)\./.exec(host);
+      if (match && OCI_REGION_RE.test(match[1])) return match[1];
+    }
+    if (!this.credentials || this.config.endpoint) return undefined;
+    return (await raceSignal(this.credentials.location(), signal)).region;
+  }
+
+  /** Polls a work request until it succeeds; throws if it fails. */
+  private async awaitWorkRequest(
+    id: string,
+    what: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const deadline = Date.now() + COPY_WORK_REQUEST_TIMEOUT_MS;
+    const path = `/workRequests/${encodeURIComponent(id)}`;
+    for (let delay = COPY_POLL_MIN_MS;;) {
+      const resp = await this.send({
+        op: "getWorkRequest",
+        method: "GET",
+        path,
+        absolutePath: true,
+      }, signal);
+      const { status } = await resp.json() as { status?: string };
+      if (status === "COMPLETED") return;
+      if (status === "FAILED" || status === "CANCELED") {
+        let detail = "";
+        try {
+          const errors = await (await this.send({
+            op: "listWorkRequestErrors",
+            method: "GET",
+            path: `${path}/errors`,
+            absolutePath: true,
+          }, signal)).json() as { code?: string; message?: string }[];
+          detail = errors.map((e) => `${e.code ?? "?"}: ${e.message ?? ""}`)
+            .join("; ");
+        } catch {
+          // The status is the failure; its details are only a nicety.
+        }
+        throw new OciOperationError(
+          `OCI work request ${id} (${what}) ${status}${
+            detail ? ` — ${detail}` : ""
+          }`,
+          {
+            name: "OciOperationError",
+            httpStatusCode: null,
+            code: status,
+            bodyPreview: undefined,
+            requestId: undefined,
+          },
+        );
+      }
+      if (Date.now() + delay > deadline) {
+        throw new OciOperationError(
+          `OCI work request ${id} (${what}) did not finish within ` +
+            `${COPY_WORK_REQUEST_TIMEOUT_MS}ms (last status ${status})`,
+          {
+            name: "TimeoutError",
+            httpStatusCode: null,
+            code: undefined,
+            bodyPreview: undefined,
+            requestId: undefined,
+          },
+        );
+      }
+      await sleep(delay, signal);
+      delay = Math.min(delay * 2, COPY_POLL_MAX_MS);
+    }
+  }
+
+  /** Copy by download and upload, keeping user metadata. */
+  private async copyThroughClient(
+    sourceKey: string,
+    destKey: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const head = await this.getMetadata(sourceKey, signal);
+    if (!head.exists) {
+      throw new NotFoundError(`OCI copyObject source not found: ${sourceKey}`);
+    }
+    const { data } = await this.getObject(sourceKey, signal, {
+      timeoutMs: scaledTimeoutMs(this.defaultRequestTimeoutMs, head.size ?? 0),
+    });
     await this.putObject(destKey, data, signal, {
       timeoutScalesWithBody: true,
+      metadata: head.metadata,
     });
   }
 
@@ -1182,6 +1407,8 @@ export class OciClient {
   ): Promise<string[]> {
     const prefixLen = this.prefix ? this.prefix.length + 1 : 0;
     const out: string[] = [];
+    const emitted = new Set<string>();
+    const seen = new Set<string>();
     let start: string | undefined;
     do {
       const resp = await this.send({
@@ -1201,11 +1428,38 @@ export class OciClient {
         nextStartWith?: string;
       };
       for (const prefix of data.prefixes ?? []) {
-        out.push(prefix.slice(prefixLen));
+        const dir = prefix.slice(prefixLen);
+        if (!emitted.has(dir)) {
+          emitted.add(dir);
+          out.push(dir);
+        }
       }
       start = data.nextStartWith;
+      OciClient.guardPageToken(seen, start, "listCommonPrefixes");
     } while (start);
     return out;
+  }
+
+  /** Throws when a listing hands back a page token it already gave. */
+  private static guardPageToken(
+    seen: Set<string>,
+    token: string | undefined,
+    op: string,
+  ): void {
+    if (token === undefined) return;
+    if (seen.has(token)) {
+      throw new OciOperationError(
+        `OCI ${op} repeated the page token ${JSON.stringify(token)}`,
+        {
+          name: "PaginationError",
+          httpStatusCode: null,
+          code: undefined,
+          bodyPreview: undefined,
+          requestId: undefined,
+        },
+      );
+    }
+    seen.add(token);
   }
 
   /** Lists all objects (handling pagination). */
@@ -1224,11 +1478,13 @@ export class OciClient {
         });
         try {
           const all: OciListEntry[] = [];
+          const seen = new Set<string>();
           let pageToken: string | undefined;
           do {
             const result = await this.listObjects(subPrefix, pageToken, signal);
             all.push(...result.entries);
             pageToken = result.truncated ? result.pageToken : undefined;
+            OciClient.guardPageToken(seen, pageToken, "listObjects");
           } while (pageToken);
           return all;
         } catch (err) {

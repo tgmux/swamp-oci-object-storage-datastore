@@ -23,8 +23,10 @@ import {
 import { join } from "jsr:@std/path@1";
 import {
   createHash,
+  createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
+  verify,
   X509Certificate,
 } from "node:crypto";
 import {
@@ -34,6 +36,7 @@ import {
   InstancePrincipalCredentialSource,
   jwtExpiry,
   loadProfile,
+  OciCredentialError,
   parseOciConfig,
   pemBody,
   resolveAuthType,
@@ -577,4 +580,255 @@ Deno.test("resource principal: unsupported or missing version is explained", asy
     );
     assertMatch((err as Error).message, /version 1\.1 is not supported/);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Known answers: Oracle's published signing test values
+// ---------------------------------------------------------------------------
+
+// The test key and signing strings from "Request Signatures", Test Values,
+// https://docs.oracle.com/en-us/iaas/Content/API/Concepts/signingrequests.htm
+// Oracle publishes them for testing signing code. The page gives no
+// signature bytes, so a signature made here is checked with plain RSA
+// verification against Oracle's signing string, not with this module's own
+// verifier: a canonicalisation mistake shared by signer and verifier fails.
+const ORACLE_TEST_KEY = `-----BEGIN RSA PRIVATE KEY-----
+MIICXgIBAAKBgQDCFENGw33yGihy92pDjZQhl0C36rPJj+CvfSC8+q28hxA161QF
+NUd13wuCTUcq0Qd2qsBe/2hFyc2DCJJg0h1L78+6Z4UMR7EOcpfdUE9Hf3m/hs+F
+UR45uBJeDK1HSFHD8bHKD6kv8FPGfJTotc+2xjJwoYi+1hqp1fIekaxsyQIDAQAB
+AoGBAJR8ZkCUvx5kzv+utdl7T5MnordT1TvoXXJGXK7ZZ+UuvMNUCdN2QPc4sBiA
+QWvLw1cSKt5DsKZ8UETpYPy8pPYnnDEz2dDYiaew9+xEpubyeW2oH4Zx71wqBtOK
+kqwrXa/pzdpiucRRjk6vE6YY7EBBs/g7uanVpGibOVAEsqH1AkEA7DkjVH28WDUg
+f1nqvfn2Kj6CT7nIcE3jGJsZZ7zlZmBmHFDONMLUrXR/Zm3pR5m0tCmBqa5RK95u
+412jt1dPIwJBANJT3v8pnkth48bQo/fKel6uEYyboRtA5/uHuHkZ6FQF7OUkGogc
+mSJluOdc5t6hI1VsLn0QZEjQZMEOWr+wKSMCQQCC4kXJEsHAve77oP6HtG/IiEn7
+kpyUXRNvFsDE0czpJJBvL/aRFUJxuRK91jhjC68sA7NsKMGg5OXb5I5Jj36xAkEA
+gIT7aFOYBFwGgQAQkWNKLvySgKbAZRTeLBacpHMuQdl1DfdntvAyqpAZ0lY0RKmW
+G6aFKaqQfOXKCyWoUiVknQJAXrlgySFci/2ueKlIE1QqIiLSZ8V8OlpFLRnb1pzI
+7U1yQXnTAEFYM560yJlzUpOb1V4cScGd365tiSMvxLOvTA==
+-----END RSA PRIVATE KEY-----`;
+const ORACLE_TEST_DATE = "Thu, 05 Jan 2014 21:31:40 GMT";
+
+function oracleSignature(headers: Headers): { names: string; sig: string } {
+  const auth = headers.get("authorization")!;
+  return {
+    names: /headers="([^"]+)"/.exec(auth)![1],
+    sig: /signature="([^"]+)"/.exec(auth)![1],
+  };
+}
+
+Deno.test("signRequest: matches Oracle's published GET signing string", () => {
+  const privateKey = createPrivateKey(ORACLE_TEST_KEY);
+  const url = new URL(
+    "https://iaas.us-phoenix-1.oraclecloud.com/20160918/instances" +
+      "?availabilityDomain=Pjwf%3A%20PHX-AD-1" +
+      "&compartmentId=ocid1.compartment.oc1..aaaaaaaam3we6vgnherjq5q2i" +
+      "dnccdflvjsnog7mlr6rtdb25gilchfeyjxa&displayName=TeamXInstances&" +
+      "volumeId=ocid1.volume.oc1.phx.abyhqljrgvttnlx73nmrwfaux7kcvzfs3s66izvxf2h" +
+      "4lgvyndsdsnoiwr5q",
+  );
+  const headers = new Headers({ date: ORACLE_TEST_DATE });
+  signRequest("GET", url, headers, { keyId: "t/u/f", privateKey });
+  // Oracle's signing string, its display line breaks removed.
+  const expected = [
+    `date: ${ORACLE_TEST_DATE}`,
+    "(request-target): get /20160918/instances?availabilityDomain=Pjwf%3A%20PH" +
+    "X-AD-1&compartmentId=ocid1.compartment.oc1..aaaaaaaam3we6vgnherjq5q2i" +
+    "dnccdflvjsnog7mlr6rtdb25gilchfeyjxa&displayName=TeamXInstances&" +
+    "volumeId=ocid1.volume.oc1.phx.abyhqljrgvttnlx73nmrwfaux7kcvzfs3s66izvxf2h" +
+    "4lgvyndsdsnoiwr5q",
+    "host: iaas.us-phoenix-1.oraclecloud.com",
+  ].join("\n");
+  const { names, sig } = oracleSignature(headers);
+  assertEquals(names, "date (request-target) host");
+  assert(
+    verify(
+      "sha256",
+      new TextEncoder().encode(expected),
+      createPublicKey(privateKey),
+      Uint8Array.from(atob(sig), (c) => c.charCodeAt(0)),
+    ),
+    "signature does not verify against Oracle's signing string",
+  );
+});
+
+Deno.test("signRequest: matches Oracle's published POST signing string layout", () => {
+  const privateKey = createPrivateKey(ORACLE_TEST_KEY);
+  const url = new URL(
+    "https://iaas.us-phoenix-1.oraclecloud.com/20160918/volumeAttachments",
+  );
+  const body = new TextEncoder().encode(JSON.stringify({
+    compartmentId: "ocid1.compartment.oc1..example",
+    instanceId: "ocid1.instance.oc1.phx.example",
+    volumeId: "ocid1.volume.oc1.phx.example",
+  }));
+  const headers = new Headers({
+    date: ORACLE_TEST_DATE,
+    "content-type": "application/json",
+  });
+  signRequest("POST", url, headers, { keyId: "t/u/f", privateKey }, {
+    body,
+    signBody: true,
+  });
+  // Oracle's POST signing string, with this body's length and digest (the
+  // page's body has placeholder OCIDs, so its digest cannot be matched).
+  const expected = [
+    `date: ${ORACLE_TEST_DATE}`,
+    "(request-target): post /20160918/volumeAttachments",
+    "host: iaas.us-phoenix-1.oraclecloud.com",
+    `content-length: ${body.byteLength}`,
+    "content-type: application/json",
+    `x-content-sha256: ${createHash("sha256").update(body).digest("base64")}`,
+  ].join("\n");
+  const { names, sig } = oracleSignature(headers);
+  assertEquals(
+    names,
+    "date (request-target) host content-length content-type x-content-sha256",
+  );
+  assert(
+    verify(
+      "sha256",
+      new TextEncoder().encode(expected),
+      createPublicKey(privateKey),
+      Uint8Array.from(atob(sig), (c) => c.charCodeAt(0)),
+    ),
+    "signature does not verify against Oracle's signing string",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Shared loads, transient failures and refresh
+// ---------------------------------------------------------------------------
+
+/** A fake IMDS and auth service whose federation answers are scripted. */
+function fakeInstanceServices(
+  federate: () => Response | Promise<Response>,
+): { base: string; calls: () => number; close: () => Promise<void> } {
+  let calls = 0;
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen() {} },
+    async (req) => {
+      const path = new URL(req.url).pathname;
+      switch (path) {
+        case "/opc/v2/identity/cert.pem":
+          return new Response(INSTANCE_LEAF_CERT);
+        case "/opc/v2/identity/key.pem":
+          return new Response(INSTANCE_LEAF_KEY);
+        case "/opc/v2/identity/intermediate.pem":
+          return new Response(INSTANCE_INTERMEDIATE_CERT);
+        case "/v1/x509":
+          calls++;
+          await req.arrayBuffer();
+          return await federate();
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  return {
+    base: `http://127.0.0.1:${(server.addr as Deno.NetAddr).port}`,
+    calls: () => calls,
+    close: () => server.shutdown(),
+  };
+}
+
+Deno.test({
+  name:
+    "instance principal: one caller's abort does not fail another waiting on the same load",
+  sanitizeResources: false,
+  fn: async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => release = r);
+    const token = fakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600 });
+    const svc = fakeInstanceServices(async () => {
+      await gate;
+      return Response.json({ token });
+    });
+    try {
+      const source = new InstancePrincipalCredentialSource({
+        imdsBase: `${svc.base}/opc/v2`,
+        federationEndpoint: `${svc.base}/v1/x509`,
+      });
+      const controller = new AbortController();
+      const a = source.identity(controller.signal);
+      const b = source.identity();
+      controller.abort(new DOMException("cancelled", "AbortError"));
+      await assertRejects(() => a);
+      release();
+      assertEquals((await b).keyId, `ST$${token}`);
+      assertEquals(svc.calls(), 1);
+    } finally {
+      release();
+      await svc.close();
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "instance principal: a 503 from the auth service is transient; a failed early refresh keeps the valid token",
+  sanitizeResources: false,
+  fn: async () => {
+    // Expires in 4 minutes: inside the 5-minute refresh margin, still valid.
+    const token = fakeJwt({ exp: Math.floor(Date.now() / 1000) + 240 });
+    let fail = false;
+    const svc = fakeInstanceServices(() =>
+      fail ? new Response("busy", { status: 503 }) : Response.json({ token })
+    );
+    try {
+      const source = new InstancePrincipalCredentialSource({
+        imdsBase: `${svc.base}/opc/v2`,
+        federationEndpoint: `${svc.base}/v1/x509`,
+      });
+      assertEquals((await source.identity()).keyId, `ST$${token}`);
+      fail = true;
+      // The refresh fails, but the token it would replace still works.
+      assertEquals((await source.identity()).keyId, `ST$${token}`);
+      assertEquals(svc.calls(), 2);
+      // With nothing to fall back on, the failure surfaces, marked transient.
+      source.invalidate();
+      const err = await assertRejects(() => source.identity());
+      assert(err instanceof OciCredentialError);
+      assertEquals(err.transient, true);
+    } finally {
+      await svc.close();
+    }
+  },
+});
+
+Deno.test("resource principal: a token without exp is cached, not reloaded per request", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }) as string;
+  const dir = await Deno.makeTempDir();
+  try {
+    const tokenFile = join(dir, "rpst");
+    await Deno.writeTextFile(tokenFile, fakeJwt({ sub: "first" }));
+    await withEnv({
+      OCI_RESOURCE_PRINCIPAL_VERSION: "2.2",
+      OCI_RESOURCE_PRINCIPAL_RPST: tokenFile,
+      OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM: pem,
+      OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM_PASSPHRASE: undefined,
+    }, async () => {
+      const source = new ResourcePrincipalCredentialSource();
+      const first = (await source.identity()).keyId;
+      await Deno.writeTextFile(tokenFile, fakeJwt({ sub: "second" }));
+      assertEquals((await source.identity()).keyId, first);
+      source.invalidate();
+      assert((await source.identity()).keyId !== first);
+    });
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("loadProfile: OCI_CLI_REGION alone keeps the missing-profile reason", async () => {
+  await withEnv(
+    { ...CLEAN_ENV, OCI_CLI_REGION: "eu-frankfurt-1" },
+    async () => {
+      await assertRejects(
+        () => loadProfile("/nonexistent/oci/config", "DEFAULT"),
+        Error,
+        "does not exist",
+      );
+    },
+  );
 });

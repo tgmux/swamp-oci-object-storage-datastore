@@ -28,11 +28,7 @@
 import { hostname } from "node:os";
 import { SpanStatusCode } from "npm:@opentelemetry/api@1.9.0";
 import type { DistributedLock, LockInfo, LockOptions } from "./interfaces.ts";
-import {
-  NotFoundError,
-  type OciClient,
-  OciOperationError,
-} from "./oci_client.ts";
+import { NotFoundError, type OciClient } from "./oci_client.ts";
 import { Attr, getTracer } from "./tracing.ts";
 
 const DEFAULT_TTL_MS = 30_000;
@@ -66,12 +62,13 @@ function randomSleep(minMs: number, maxMs: number): Promise<void> {
  * A 403, a 5xx or a dropped connection is not evidence the lock is gone, and
  * a holder that read it that way would abandon a lock it still holds. The
  * only answer that settles ownership is a read that comes back and says the
- * object is absent. Matches on status as well as type in case a 404 reaches
- * us without being narrowed to `NotFoundError`.
+ * object is absent: `NotFoundError` (404 `ObjectNotFound`) only. OCI also
+ * answers 404 `BucketNotFound` and `NotAuthorizedOrNotFound` (a policy that
+ * stopped allowing the read, say mid-change); those say nothing about the
+ * lock object, so they are not absence.
  */
 function isAbsent(error: unknown): boolean {
-  return error instanceof NotFoundError ||
-    (error instanceof OciOperationError && error.httpStatusCode === 404);
+  return error instanceof NotFoundError;
 }
 
 /** Thrown when a lock cannot be acquired within the configured timeout. */

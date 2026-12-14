@@ -41,6 +41,10 @@ export const EMULATOR_NAMESPACE = "testns";
 export const EMULATOR_BUCKET = "test-bucket";
 
 export interface OciEmulatorOptions {
+  /** Polls a copy work request answers IN_PROGRESS before COMPLETED. */
+  copyPolls?: number;
+  /** When set, copy work requests fail with this message. */
+  copyFails?: string;
   /**
    * Answers an object request with this response, when it returns one.
    * `request` gives the headers (e.g. `if-none-match`, `opc-meta-*`).
@@ -72,7 +76,9 @@ export interface OciEmulatorRequest {
     | "media"
     | "metadata"
     | "upload"
-    | "delete";
+    | "delete"
+    | "copy"
+    | "workRequest";
   /** The object name, or the list prefix for a list. */
   name: string;
   status: number;
@@ -144,6 +150,8 @@ export function createOciEmulatorHandler(
 ): { handler: (req: Request) => Promise<Response>; state: OciEmulatorState } {
   const state: OciEmulatorState = { objects: new Map(), requests: [], options };
   let nextEtag = 1000;
+  /** Copy work requests, done once polled `copyPolls` times (default 1). */
+  const workRequests = new Map<string, { polls: number }>();
 
   /** Does `if-match` / `if-none-match` hold for the current object? */
   const holds = (current: OciEmulatorObject | undefined, req: Request) => {
@@ -170,6 +178,54 @@ export function createOciEmulatorHandler(
     const object = raw.match(/^\/n\/([^/]+)\/b\/([^/]+)\/o\/([^/]+)$/);
     const list = raw.match(/^\/n\/([^/]+)\/b\/([^/]+)\/o$/);
     const bucket = raw.match(/^\/n\/([^/]+)\/b\/([^/]+)\/?$/);
+    const copy = raw.match(/^\/n\/([^/]+)\/b\/([^/]+)\/actions\/copyObject$/);
+    const workRequest = raw.match(/^\/workRequests\/([^/]+)(\/errors)?$/);
+
+    if (copy && req.method === "POST") {
+      const spec = await req.json() as {
+        sourceObjectName: string;
+        destinationRegion: string;
+        destinationObjectName: string;
+      };
+      record("copy", spec.destinationObjectName);
+      if (state.options.missingBucket) return bucketMissing("POST");
+      const source = state.objects.get(spec.sourceObjectName);
+      if (!source) return jsonError(404, "ObjectNotFound");
+      if (!spec.destinationRegion) return jsonError(400, "InvalidParameter");
+      const id = crypto.randomUUID();
+      workRequests.set(id, { polls: 0 });
+      // OCI copies asynchronously; the emulator copies at once and reports
+      // the work request done after it has been polled.
+      state.objects.set(spec.destinationObjectName, {
+        body: source.body.slice(),
+        etag: nextEtag++,
+        updated: new Date(),
+        ...(source.metadata ? { metadata: { ...source.metadata } } : {}),
+      });
+      return new Response(null, {
+        status: 202,
+        headers: { "opc-work-request-id": id },
+      });
+    }
+
+    if (workRequest && req.method === "GET") {
+      const wr = workRequests.get(workRequest[1]);
+      record("workRequest", workRequest[1]);
+      if (!wr) return jsonError(404, "NotFound");
+      const failed = state.options.copyFails;
+      if (workRequest[2]) {
+        return Response.json(
+          failed ? [{ code: "CopyFailed", message: failed }] : [],
+        );
+      }
+      wr.polls++;
+      const status = failed
+        ? "FAILED"
+        : wr.polls > (state.options.copyPolls ?? 1)
+        ? "COMPLETED"
+        : "IN_PROGRESS";
+      return Response.json({ id: workRequest[1], status });
+    }
 
     if (raw === "/n/" && req.method === "GET") {
       record("namespace", "");

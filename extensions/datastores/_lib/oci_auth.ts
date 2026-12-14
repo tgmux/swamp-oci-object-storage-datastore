@@ -87,6 +87,50 @@ export interface OciCredentialSource {
 /** Thrown when credentials cannot be loaded at all (file, variable, IMDS). */
 export class OciCredentialError extends Error {
   override readonly name = "CredentialsProviderError";
+  /**
+   * True when the failure may pass on its own (the metadata or auth service
+   * was unreachable, timed out, or answered 429 / 5xx), so the request may
+   * be retried; false for a setup problem that a retry cannot fix.
+   */
+  readonly transient: boolean;
+
+  constructor(message: string, options: { transient?: boolean } = {}) {
+    super(message);
+    this.transient = options.transient ?? false;
+  }
+}
+
+/**
+ * Settles with `shared`, unless `signal` aborts first, which rejects with
+ * the signal's reason. Shared work (a token load, a namespace lookup) runs
+ * under its own timeouts, so one caller's abort ends only that caller's wait
+ * and never fails the others waiting on the same promise.
+ */
+export function raceSignal<T>(
+  shared: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return shared;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    shared.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+/** 429 and 5xx: the service may answer differently on a retry. */
+function transientStatus(status: number): boolean {
+  return status === 429 || status >= 500;
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +424,9 @@ export async function loadProfile(
     if (value !== undefined) overrides[field] = value;
   }
   const profile = { ...(fromFile ?? {}), ...overrides };
-  if (!fromFile && Object.keys(overrides).length === 0) {
+  // OCI_CLI_REGION alone is no credential: keep the file's reason.
+  const credentialOverride = Object.keys(overrides).some((k) => k !== "region");
+  if (!fromFile && !credentialOverride) {
     throw new OciCredentialError(
       `No OCI credentials: ${fileError}. Create it with 'oci setup config', ` +
         `or set OCI_CLI_USER, OCI_CLI_TENANCY, OCI_CLI_FINGERPRINT and ` +
@@ -533,18 +579,16 @@ export function tenancyFromCertificate(cert: X509Certificate): string {
   );
 }
 
-/** Fetches a URL with a timeout composed with the caller's signal. */
+/**
+ * Fetches a URL under its own timeout only: the loads that use it are
+ * shared by concurrent callers, who each wait through `raceSignal`.
+ */
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
-  signal?: AbortSignal,
 ): Promise<Response> {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return await fetch(url, {
-    ...init,
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
+  return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
 }
 
 /** Overridable for tests: the IMDS base URL and the federation endpoint. */
@@ -570,43 +614,51 @@ export class InstancePrincipalCredentialSource implements OciCredentialSource {
     { identity: OciSigningIdentity; expiresAt: number }
   >;
   private regionInfo?: OciLocation;
+  private locating?: Promise<OciLocation>;
 
   constructor(options: InstancePrincipalOptions = {}) {
     this.imdsBase = (options.imdsBase ?? IMDS_BASE).replace(/\/+$/, "");
     this.federationOverride = options.federationEndpoint;
   }
 
-  private async imds(path: string, signal?: AbortSignal): Promise<string> {
+  private async imds(path: string): Promise<string> {
     let resp: Response;
     try {
       resp = await fetchWithTimeout(
         `${this.imdsBase}${path}`,
         { headers: { authorization: "Bearer Oracle" } },
         IMDS_TIMEOUT_MS,
-        signal,
       );
     } catch (err) {
-      if (signal?.aborted) throw err;
       const message = err instanceof Error ? err.message : String(err);
       throw new OciCredentialError(
         `Could not reach the OCI instance metadata service (${path}): ` +
           `${message}. Instance principals work only on an OCI compute ` +
           `instance; elsewhere use auth "api_key" or "security_token".`,
+        { transient: true },
       );
     }
     const text = await resp.text();
     if (!resp.ok) {
       throw new OciCredentialError(
         `The OCI instance metadata service answered ${resp.status} for ${path}`,
+        { transient: transientStatus(resp.status) },
       );
     }
     return text;
   }
 
-  async location(signal?: AbortSignal): Promise<OciLocation> {
-    if (this.regionInfo) return this.regionInfo;
+  location(signal?: AbortSignal): Promise<OciLocation> {
+    if (this.regionInfo) return Promise.resolve(this.regionInfo);
+    this.locating ??= this.loadLocation().finally(() => {
+      this.locating = undefined;
+    });
+    return raceSignal(this.locating, signal);
+  }
+
+  private async loadLocation(): Promise<OciLocation> {
     const info = JSON.parse(
-      await this.imds("/instance/regionInfo", signal),
+      await this.imds("/instance/regionInfo"),
     ) as {
       regionIdentifier?: string;
       realmDomainComponent?: string;
@@ -623,13 +675,14 @@ export class InstancePrincipalCredentialSource implements OciCredentialSource {
     return this.regionInfo;
   }
 
-  private async load(
-    signal?: AbortSignal,
-  ): Promise<{ identity: OciSigningIdentity; expiresAt: number }> {
+  /** Runs under its own timeouts only: callers share it (see raceSignal). */
+  private async load(): Promise<
+    { identity: OciSigningIdentity; expiresAt: number }
+  > {
     const [leafPem, leafKeyPem, intermediatePem] = await Promise.all([
-      this.imds("/identity/cert.pem", signal),
-      this.imds("/identity/key.pem", signal),
-      this.imds("/identity/intermediate.pem", signal),
+      this.imds("/identity/cert.pem"),
+      this.imds("/identity/key.pem"),
+      this.imds("/identity/intermediate.pem"),
     ]);
     const leaf = new X509Certificate(leafPem);
     const tenancy = tenancyFromCertificate(leaf);
@@ -646,7 +699,7 @@ export class InstancePrincipalCredentialSource implements OciCredentialSource {
 
     let endpoint = this.federationOverride;
     if (!endpoint) {
-      const { region, realmDomain } = await this.location(signal);
+      const { region, realmDomain } = await this.location();
       endpoint = `https://auth.${region}.${realmDomain}/v1/x509`;
     }
     const body = new TextEncoder().encode(JSON.stringify({
@@ -670,13 +723,12 @@ export class InstancePrincipalCredentialSource implements OciCredentialSource {
         url.href,
         { method: "POST", headers, body: body as BodyInit },
         FEDERATION_TIMEOUT_MS,
-        signal,
       );
     } catch (err) {
-      if (signal?.aborted) throw err;
       const message = err instanceof Error ? err.message : String(err);
       throw new OciCredentialError(
         `Could not reach the OCI auth service at ${url.host}: ${message}`,
+        { transient: true },
       );
     }
     const text = await resp.text();
@@ -684,6 +736,7 @@ export class InstancePrincipalCredentialSource implements OciCredentialSource {
       throw new OciCredentialError(
         `The OCI auth service refused the instance principal token request ` +
           `(HTTP ${resp.status}): ${text.slice(0, 256)}`,
+        { transient: transientStatus(resp.status) },
       );
     }
     const token = (JSON.parse(text) as { token?: string }).token;
@@ -700,16 +753,27 @@ export class InstancePrincipalCredentialSource implements OciCredentialSource {
   }
 
   async identity(signal?: AbortSignal): Promise<OciSigningIdentity> {
-    if (
-      this.cached && Date.now() < this.cached.expiresAt - REFRESH_MARGIN_MS
-    ) {
-      return this.cached.identity;
+    const cached = this.cached;
+    if (cached && Date.now() < cached.expiresAt - REFRESH_MARGIN_MS) {
+      return cached.identity;
     }
-    this.loading ??= this.load(signal).finally(() => {
+    this.loading ??= this.load().finally(() => {
       this.loading = undefined;
     });
-    this.cached = await this.loading;
-    return this.cached.identity;
+    try {
+      this.cached = await raceSignal(this.loading, signal);
+      return this.cached.identity;
+    } catch (err) {
+      // An early refresh that failed: the token still works until it
+      // expires, so keep signing with it and try again on the next request.
+      if (
+        err instanceof OciCredentialError && cached &&
+        this.cached === cached && Date.now() < cached.expiresAt - 30_000
+      ) {
+        return cached.identity;
+      }
+      throw err;
+    }
   }
 
   invalidate(): void {
@@ -741,6 +805,9 @@ async function valueOrFile(value: string, what: string): Promise<string> {
 export class ResourcePrincipalCredentialSource implements OciCredentialSource {
   readonly authType = "resource_principal" as const;
   private cached?: { identity: OciSigningIdentity; expiresAt: number };
+  private loading?: Promise<
+    { identity: OciSigningIdentity; expiresAt: number }
+  >;
 
   private async load(): Promise<
     { identity: OciSigningIdentity; expiresAt: number }
@@ -782,7 +849,11 @@ export class ResourcePrincipalCredentialSource implements OciCredentialSource {
           "OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM",
         ),
       },
-      expiresAt: exp !== undefined ? exp * 1000 : Date.now() + 5 * 60_000,
+      // Without an exp claim, re-read the (rotated in place) files every
+      // minute rather than on every request.
+      expiresAt: exp !== undefined
+        ? exp * 1000
+        : Date.now() + REFRESH_MARGIN_MS + 60_000,
     };
   }
 
@@ -791,13 +862,16 @@ export class ResourcePrincipalCredentialSource implements OciCredentialSource {
     return { region: env("OCI_RESOURCE_PRINCIPAL_REGION") };
   }
 
-  async identity(): Promise<OciSigningIdentity> {
+  async identity(signal?: AbortSignal): Promise<OciSigningIdentity> {
     if (
       this.cached && Date.now() < this.cached.expiresAt - REFRESH_MARGIN_MS
     ) {
       return this.cached.identity;
     }
-    this.cached = await this.load();
+    this.loading ??= this.load().finally(() => {
+      this.loading = undefined;
+    });
+    this.cached = await raceSignal(this.loading, signal);
     return this.cached.identity;
   }
 

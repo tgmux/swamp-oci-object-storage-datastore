@@ -184,6 +184,11 @@ Deno.test("datastore export conforms to DatastoreProvider contract", () => {
         configFile: "~/.oci/config",
         requestTimeoutMs: 60_000,
       },
+      {
+        bucket: "b",
+        endpoint: "http://127.0.0.1:9000",
+        region: "us-gov-ashburn-1",
+      },
     ],
     invalidConfigs: [
       {},
@@ -196,6 +201,11 @@ Deno.test("datastore export conforms to DatastoreProvider contract", () => {
       { bucket: "b", auth: "password" },
       { bucket: "b", endpoint: "not-a-url" },
       { bucket: "b", namespaceName: "Upper" },
+      { bucket: ".." },
+      { bucket: "b", region: "iad" },
+      { bucket: "b", endpoint: "http://objectstorage.example.com" },
+      { bucket: "b", endpoint: "https://objectstorage.example.com/?x=1" },
+      { bucket: "b", endpoint: "https://user:pw@objectstorage.example.com" },
     ],
   });
 });
