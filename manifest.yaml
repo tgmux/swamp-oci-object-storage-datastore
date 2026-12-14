@@ -1,0 +1,82 @@
+manifestVersion: 1
+name: "@dodgy-cloud/oci-object-storage-datastore"
+version: "2026.12.13.1"
+license: "AGPL-3.0-or-later"
+description: |
+  Store swamp's runtime data in an Oracle Cloud Infrastructure (OCI) Object
+  Storage bucket, through the native Object Storage API, with local cache
+  synchronization. Hosts both datastore formats:
+
+  - v2: bidirectional sync between a local cache directory and the bucket,
+    with distributed locking on ETag preconditions (`if-none-match: *` to
+    create, `if-match` to compare-and-swap) and a heartbeat, shard-first
+    indexing, two-phase sync, per-path dirty tracking and namespace-scoped
+    sync for multi-repo shared datastores.
+  - v3: a datastore-wide control plane at `_control/` that holds the writer
+    lease and replication lineage, and `storage/1` chunk storage under
+    `_blobs/` with 16 MiB single-request puts. Swamp ships the v3 commit-log
+    replica through these (no Litestream replica target), so no S3
+    compatibility credentials are needed. v3 runs on macOS and Linux.
+
+  Setup and `swamp datastore status` probe that the bucket honours the ETag
+  preconditions locking depends on, and fail instead of reporting healthy
+  when it does not.
+
+  Ported from `@swamp/gcs-datastore` (System Initiative / Elder Swamp Club,
+  AGPL-3.0-or-later): the sync, lock and v3 logic are theirs; the client,
+  request signing and authentication are OCI's.
+
+  ## Authentication
+
+  Requests are signed with OCI's HTTP signature scheme. No credential goes
+  in the datastore config. The `auth` option (or `OCI_CLI_AUTH`) selects:
+
+  - `api_key` (default): a profile of `~/.oci/config` (`oci setup config`).
+    `configFile` / `OCI_CLI_CONFIG_FILE` and `profile` / `OCI_CLI_PROFILE`
+    choose which; `OCI_CLI_USER`, `OCI_CLI_TENANCY`, `OCI_CLI_FINGERPRINT`,
+    `OCI_CLI_KEY_FILE` (or `OCI_CLI_KEY_CONTENT`) and `OCI_CLI_REGION`
+    override it or stand in for it in CI. Encrypted keys use `pass_phrase`.
+  - `security_token`: a session from `oci session authenticate`.
+  - `instance_principal`: the identity of the OCI compute instance.
+  - `resource_principal`: OCI Functions and other resource principals
+    (version 2.2).
+
+  Leave `auth` and `profile` out of a shared `.swamp.yaml` so each machine
+  can choose through the environment.
+
+  ## Required policy
+
+  ```
+  Allow group <group> to manage objects in compartment <compartment>
+    where target.bucket.name = '<bucket>'
+  Allow group <group> to read buckets in compartment <compartment>
+  ```
+
+  For instance or resource principals, use a dynamic group instead of a
+  group.
+
+  ## Usage
+
+  ```bash
+  swamp extension pull @dodgy-cloud/oci-object-storage-datastore
+  swamp datastore setup extension @dodgy-cloud/oci-object-storage-datastore \
+    --config '{"bucket": "my-bucket", "prefix": "swamp", "region": "eu-frankfurt-1"}' --json
+  ```
+
+  Config: `bucket` (required), `prefix`, `region`, `namespaceName` (read
+  from the API when omitted), `endpoint` (other realms, private endpoints),
+  `auth`, `configFile`, `profile`, `pullConcurrency`, `pushConcurrency`,
+  `requestTimeoutMs` (or `SWAMP_OCI_REQUEST_TIMEOUT_MS`).
+repository: https://github.com/tgmux/swamp-oci-object-storage-datastore
+datastores:
+  - oci.ts
+additionalFiles:
+  - LICENSE.txt
+  - README.md
+platforms: []
+labels:
+  - datastore
+  - oci
+  - oracle-cloud
+  - object-storage
+  - storage

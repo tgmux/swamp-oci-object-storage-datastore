@@ -1,0 +1,24 @@
+{
+  "tasks": {
+    "check": "deno check extensions/datastores/oci.ts",
+    "lint": "deno lint extensions/datastores/",
+    "fmt": "deno fmt extensions/datastores/",
+    "fmt:check": "deno fmt --check extensions/datastores/",
+    "test": "deno test --allow-read --allow-write --allow-env --allow-net --allow-sys extensions/datastores/"
+  },
+  "lint": {
+    "rules": {
+      "exclude": ["no-import-prefix"]
+    }
+  },
+  "imports": {
+    "zod": "npm:zod@4.6.7",
+    "@std/path": "jsr:@std/path@1",
+    "@std/fs": "jsr:@std/fs@1",
+    "@swamp-club/swamp-testing": "jsr:@swamp-club/swamp-testing@0.20261211.92",
+    "@opentelemetry/api": "npm:@opentelemetry/api@1.9.0"
+  },
+  "minimumDependencyAge": {
+    "exclude": ["jsr:@swamp-club/swamp-testing"]
+  }
+}

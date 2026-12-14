@@ -1,0 +1,99 @@
+// Copyright (C) 2026 dodgy-cloud
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+/**
+ * Test-only fixtures: a self-signed stand-in for an OCI instance identity
+ * certificate (its subject names the tenancy as OCI's do), its PKCS#1 key,
+ * and an intermediate certificate. Generated with openssl for these tests;
+ * they grant nothing anywhere.
+ */
+
+export const TEST_TENANCY = "ocid1.tenancy.oc1..aaaatesttenancy";
+
+export const INSTANCE_LEAF_CERT = `-----BEGIN CERTIFICATE-----
+MIIEgjCCA2qgAwIBAgIUJK+l+VwLw/rGn+GgDTsMND0Ez4wwDQYJKoZIhvcNAQEL
+BQAwgd8xIDAeBgNVBAMMF29jaWQxLmluc3RhbmNlLm9jMS50ZXN0MR4wHAYDVQQL
+DBVvcGMtY2VydHR5cGU6aW5zdGFuY2UxNDAyBgNVBAsMK29wYy1jb21wYXJ0bWVu
+dDpvY2lkMS5jb21wYXJ0bWVudC5vYzEuLnRlc3QxLTArBgNVBAsMJG9wYy1pbnN0
+YW5jZTpvY2lkMS5pbnN0YW5jZS5vYzEudGVzdDE2MDQGA1UECwwtb3BjLXRlbmFu
+dDpvY2lkMS50ZW5hbmN5Lm9jMS4uYWFhYXRlc3R0ZW5hbmN5MCAXDTI2MTIxNDAy
+NDcwOVoYDzIxMjYxMTIwMDI0NzA5WjCB3zEgMB4GA1UEAwwXb2NpZDEuaW5zdGFu
+Y2Uub2MxLnRlc3QxHjAcBgNVBAsMFW9wYy1jZXJ0dHlwZTppbnN0YW5jZTE0MDIG
+A1UECwwrb3BjLWNvbXBhcnRtZW50Om9jaWQxLmNvbXBhcnRtZW50Lm9jMS4udGVz
+dDEtMCsGA1UECwwkb3BjLWluc3RhbmNlOm9jaWQxLmluc3RhbmNlLm9jMS50ZXN0
+MTYwNAYDVQQLDC1vcGMtdGVuYW50Om9jaWQxLnRlbmFuY3kub2MxLi5hYWFhdGVz
+dHRlbmFuY3kwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC//uLiU8q6
+lQp6M3zgzrMiLDjRC3yg98WsaC8Psm0jut5tnNjObUikmezirDBBFn6d0kNzIuLC
+UqthqtmgCmyPmKV4MaQLGGypI3qLd4M6eOn5ygkQJoqWSt1AGd8TZ5p37H2ps3ui
+rIETUvmzNEhGKypoM/A55VjyGFmFG1N3d2nbrGbgpiXNUl0B7uqNDdboh+gvqbYW
+FTIfybwouIGkcYsxHk+g2VXPl0BlFIm+mCkDrsuSNAwazTu03gwtmkjVfRFKJqi9
+iNmN5hH++l0/kSeIcaV5RCxjRsJIr3cgF9c6aZ+a7nuYeXX61NFEKIeabhMcuJKQ
+LOXM0R3AWznjAgMBAAGjMjAwMB0GA1UdDgQWBBT7Uay7Qscmur96LMtC4nijmF5h
+vTAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCQ3fK+0gCGgjOI
+P0IxveOR85IqmeWuaW0QB6g2CNRl/Wt4YkyLGrh5z9Ig7RR++Oh50cAj4VHhv+fp
+HNahS6YIHgmeC6D3rgKojGTt/wOxfR7VMhaj/fdj4WsiA9CVjs9ur4engM8OkKqw
+LSNkknvDs3ZD0BnWpA4XaifQOKQk8ZUSCG/NrI4n6GsYpaP7E8UHX8tuaSvVCkbb
+GVJM3CdMPhW1PvHCQ1qNs4nLtiEoWub4bS2pBTgPJXr64XG2fE8Ky9i2VXFYOfA9
+qwR6fuSoIoprIoY5rNXJYaWcbNNfwK73GtzJn3Mh5BzulKuuO3Vtj8MnCQjPuRFZ
+DN2MMXoq
+-----END CERTIFICATE-----`;
+
+export const INSTANCE_LEAF_KEY = `-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAv/7i4lPKupUKejN84M6zIiw40Qt8oPfFrGgvD7JtI7rebZzY
+zm1IpJns4qwwQRZ+ndJDcyLiwlKrYarZoApsj5ileDGkCxhsqSN6i3eDOnjp+coJ
+ECaKlkrdQBnfE2ead+x9qbN7oqyBE1L5szRIRisqaDPwOeVY8hhZhRtTd3dp26xm
+4KYlzVJdAe7qjQ3W6IfoL6m2FhUyH8m8KLiBpHGLMR5PoNlVz5dAZRSJvpgpA67L
+kjQMGs07tN4MLZpI1X0RSiaovYjZjeYR/vpdP5EniHGleUQsY0bCSK93IBfXOmmf
+mu57mHl1+tTRRCiHmm4THLiSkCzlzNEdwFs54wIDAQABAoIBAAElPSdKhrAcSYa3
+HeydbxYqG2Cr599x+vzvVjCKyPnomIEg6W452rAYtwAXNOZ+gtzgL0TVlXLBWYJo
+qYm55jHpIDuaWDc0uxk7O/TvDppftE2oNeuhvzvsUGuce+c6vAIxKALGLlunGdIK
+sbCvBCtfAI7EmI9P3fr7yDTyF8pjqlZ18/WAYKs7pq8s0i72cvy+KWNbNnoQfZYf
+UZccVgnT4d78eCaxlty9gwGCZQg3Q5fkw7ABNmbUV7bZQvIgh3svioUWAx9qLHui
++1KpqpevYk+mqzFAJQXCYDBz2DHKDevsZCWY5rXEFhBfIox4yMSxtzDQXaDr3eOj
+PLuuMVECgYEA9M7CjBzWibRzCecmumj58iJKxTzzrr94YnpyWh2ncxo0/1Ug6jpc
+9x8LKYOnMpCF4S81pDFnXsKjHdA/z79w6fMLNOkgzVNL1MwY070JlYttqQaddxLZ
+I4K1+XNGQG4rx+xCo4T1/MjtUcrNH1yosL6hsJ2MzTOR1m+cxnAsDrsCgYEAyMYD
+HT/9VFTl7RSO/d5DESuf6k1TRgLUCYQDHFxNMcnMITlkwPS7g8sldnUiWL6Su509
+2PYkzL54VBxJQWnsFRYnaguPNsxBA5JbWK36bxW1gHLIf6O+AbzzByVEIATo+ba0
+XFbB85Ii10jHlVqDnEYz6F65jtTAgPUE9ShLUvkCgYBCK0imenz6h424lYQASrOU
+YPR4z3rGNvahF5ulA/Lox6KfiTD2XoQWP4vS0sT0g9/L9+i10qywDkfsnQdCbepl
+Mc5LpN+639LVV702LhhTFXa0gxc4wh1y3be2DxRkAeNPjGqOrDeY9e4/d2NuIKtv
+6nbluBAAvvmiTlS/xj4CVQKBgQCReVg8U2c9OZ6339OUAv3ZbSCb5pdV/SqiEnMm
+k4KjdrJfyHRGk41i+0kTwd+3Ka6sHkz37bHQYJpTZ4N00EjtJnY8kk+cxva8nclu
+QfFZmANBJOo+Aejk3YHCRbBM+wHMHiQlW/+AevyfvO5QO5ttGjj2P9x3r5QkXGTR
+NfcOEQKBgCvdn509tKgqwgNXFWnqwhC1PD8gy6z6Xvp3ddmqDgqvenhek3rEMJne
+/txMI6hF5p0HcsGBw15fhOMbKx4Gr7OaOF1G7cgpwAzuUaMuQpZd3e8jpMz8AtCf
+2iqmGjsRQVlMjpGIQ4YbCLJxIs067pGR8Y9Oe2GIyyk1If62/ZuA
+-----END RSA PRIVATE KEY-----`;
+
+export const INSTANCE_INTERMEDIATE_CERT = `-----BEGIN CERTIFICATE-----
+MIIDGjCCAgKgAwIBAgIUbK+aWCzTVycdEnY1bgpUeXm/3NEwDQYJKoZIhvcNAQEL
+BQAwLDEqMCgGA1UEAwwhUEtJU1ZDIElkZW50aXR5IEludGVybWVkaWF0ZSB0ZXN0
+MCAXDTI2MTIxNDAyNDcwOVoYDzIxMjYxMTIwMDI0NzA5WjAsMSowKAYDVQQDDCFQ
+S0lTVkMgSWRlbnRpdHkgSW50ZXJtZWRpYXRlIHRlc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQDNMrQytACxoW8lR5UYxV6P7vwXi7kmDyDMbrVbUzA+
+hvoWHm3O5Tf7fitrmh2TK88lIeYdw3R2e5oGhoXb5TrQpQ+wZB/57y6jNVAS+ZPA
+d3x8HE2SpmwnRNF/KHGOiq006Oo79BzadFQtzUgrfsoKDY+j4qf4hrtbbjAd0zDG
+HgZQhcItyUXjxm1QszXWQH5o3pec8GujCjiAefvsfr5tFOQb31BvTZMZZtgW34yj
+dghaTl9Qat15jKH4WTw8rZvCunNa2+oWHmysRwdQcGNueqdv+UYHRnhF6cFnREtQ
+PrQoFR4lCEQnKCLhkkPEuQEY0KzTncf2qXGuRIcEccV1AgMBAAGjMjAwMB0GA1Ud
+DgQWBBTgTOUF2GzVQ5BYLBhDwFsRKhkSszAPBgNVHRMBAf8EBTADAQH/MA0GCSqG
+SIb3DQEBCwUAA4IBAQBBoFpeILBr9NGytVkdV67LuXBpGQFllXRFnytV5tRU40tU
+GE0K78piKdCJ9+gpzGux6xqhCUGKEO/EY5CNRnapkZ4UmOx3IGZ5yH2iYmtOQOq2
+59Jcv2UCR9erl3ZQtIPGzMjP/YqqnyvGYIuKWZeQlNelIRGHwdAynCiVkik3CK0Z
+/VE/9LO7/QFPsC1h3vv/TFT6ck/fHN0yg0HuFEY5We3phfc1DGMRk6sK2sMccZER
+nA8Z9PFNzYaL1vpADEX0sAz0wMffd/4Rjue/O+T7hqBmE8/ubHMr//TfmbWH2LEM
+gNeVOmx65v6DC0bHAnOcFnmyYcVfNgdmwMnFkdXB
+-----END CERTIFICATE-----`;
